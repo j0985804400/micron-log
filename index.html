@@ -260,14 +260,6 @@
     }
     .view-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
     .view-right { display: flex; align-items: center; gap: 6px; }
-    .seg-mini {
-      display: inline-flex; background: #e2e8f0; padding: 3px; border-radius: 9px; gap: 2px;
-    }
-    .seg-mini button {
-      padding: 5px 10px; font-size: 12px; border-radius: 7px; background: transparent; color: #475569;
-    }
-    .seg-mini button.active { background: #ffffff; color: #0f172a; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
-
     .btn-fold-mini {
       background: #e2e8f0; color: #1e293b; padding: 6px 9px; font-size: 12px; border-radius: 8px;
     }
@@ -329,24 +321,6 @@
     .btn-add-photo { background: #f1f5f9; color: #1e293b; border: 1.5px solid var(--border); padding: 9px 10px; font-size: 13px; }
     .btn-copy-rec { background: #eff6ff; color: var(--blue); border: 1.5px solid #bfdbfe; padding: 9px 12px; font-size: 13px; white-space: nowrap; }
     .btn-del { background: transparent; color: #94a3b8; font-size: 12px; padding: 4px 6px; flex-shrink: 0; }
-
-    /* 條列展示模式 */
-    .compact-row {
-      background: #ffffff; border: 1.5px solid #cbd5e1; border-radius: 10px;
-      padding: 10px 11px; margin-bottom: 6px;
-      display: flex; justify-content: space-between; align-items: center; gap: 10px;
-      cursor: pointer;
-    }
-    .compact-row.urgent { border-left: 5px solid var(--red); background: #fffafa; }
-    .compact-left { min-width: 0; flex: 1; }
-    .compact-top { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin-bottom: 3px; }
-    .compact-part { font-size: 14px; font-weight: 800; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .compact-meta { font-size: 11px; color: #64748b; margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .compact-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-    .photo-cnt-pill {
-      background: #f1f5f9; color: #334155; border: 1px solid #cbd5e1;
-      font-size: 11px; font-weight: 800; padding: 3px 7px; border-radius: 99px;
-    }
 
     mark.hl {
       background: #fde047; color: #0f172a; padding: 0 2px; border-radius: 3px;
@@ -548,32 +522,20 @@
       </div>
     </div>
 
-    <!-- 展示模式與摺疊控制列 -->
-    <div class="view-toolbar">
+    <!-- 摺疊控制與結果摘要列 -->
+    <div class="view-toolbar" id="summary-line" style="display:none;">
       <div class="view-left">
-        <div class="seg-mini">
-          <button type="button" class="active" data-view-mode="card">🃏 卡片</button>
-          <button type="button" data-view-mode="compact">📋 條列</button>
-        </div>
+        <span id="fold-summary" style="font-size:12px; color:#475569; font-weight:700;"></span>
+        <button type="button" class="btn-reset-filter" id="btn-reset-filter" style="display:none;">清除篩選</button>
       </div>
       <div class="view-right">
-        <button type="button" class="btn-fold-mini" id="btn-expand-all">展開</button>
-        <button type="button" class="btn-fold-mini" id="btn-collapse-all">摺疊</button>
+        <button type="button" class="btn-fold-mini" id="btn-expand-all">全部展開</button>
+        <button type="button" class="btn-fold-mini" id="btn-collapse-all">全部摺疊</button>
       </div>
-    </div>
-
-    <div class="summary-line" id="summary-line" style="display:none;">
-      <span id="fold-summary"></span>
-      <button type="button" class="btn-reset-filter" id="btn-reset-filter" style="display:none;">清除篩選</button>
     </div>
 
     <div id="list-area"></div>
   </section>
-</div>
-
-<!-- 條列模式點擊後的「展示詳情卡」 -->
-<div id="modal-detail" class="modal">
-  <div class="modal-box" id="detail-box"></div>
 </div>
 
 <!-- 修改紀錄 / 補單號 / 補拍照片視窗 -->
@@ -751,9 +713,8 @@
   let catFilter = "ALL";       // ALL | SPECIAL | RETURN | NEW | GENERAL
   let selectedYear = "ALL";    // ALL | "2026" | ...
   let selectedMonth = "ALL";   // ALL | "01".."12" 
-  let viewMode = "card";       // card | compact
-  let collapsedDays = {};
-  let hasInitializedCollapse = false;
+  // 預設全部日期摺疊，僅紀錄使用者手動展開的日期
+  let expandedDays = {};
 
   // 編輯狀態
   let editingId = null;
@@ -1319,74 +1280,6 @@
     `;
   }
 
-  function renderCompactRow(r, q) {
-    const singleNrs = normalizeSingleNrs(r.nrs);
-    const passTokens = parsePassTokens(r.passNo);
-    const photoCnt = Array.isArray(r.photos) ? r.photos.length : 0;
-    const passSummary = passTokens.length
-      ? `放行：${passTokens.slice(0, 2).join(", ")}${passTokens.length > 2 ? ` (+${passTokens.length - 2})` : ""}`
-      : "無放行單";
-
-    return `
-      <div class="compact-row ${r.urgent ? "urgent" : ""}" data-open-detail="${r.id}">
-        <div class="compact-left">
-          <div class="compact-top">
-            ${r.urgent ? `<span class="b b-urg" style="padding:2px 6px;font-size:11px;">急</span>` : ""}
-            <span class="b b-cat-${r.cat}" style="padding:2px 6px;font-size:11px;">${CAT_TEXT[r.cat] || "特殊"}</span>
-            ${singleNrs
-              ? `<span class="b b-nrs" style="padding:2px 6px;font-size:12px;">NRS ${highlightText(singleNrs, q)}</span>`
-              : (r.cat === "GENERAL" ? "" : `<span class="b b-nonrs" style="padding:2px 6px;font-size:11px;">待補 NRS</span>`)
-            }
-            ${r.returnDate ? `<span class="b b-ret" style="padding:2px 6px;font-size:11px;">🔔 回貨 ${esc(formatShortDate(r.returnDate))}</span>` : ""}
-          </div>
-          <div class="compact-part">${highlightText(r.plant, q)} ｜ ${highlightText(r.part, q)}</div>
-          <div class="compact-meta">${highlightText(passSummary, q)}${r.note ? ` ・ ${highlightText(r.note, q)}` : ""}</div>
-        </div>
-        <div class="compact-right">
-          ${photoCnt > 0 ? `<span class="photo-cnt-pill">📷 ${photoCnt}</span>` : ""}
-          <span style="color:#94a3b8;font-size:14px;">›</span>
-        </div>
-      </div>
-    `;
-  }
-
-  function openDetailModal(recId) {
-    const r = records.find(x => x.id === recId);
-    if (!r) return;
-    const box = document.getElementById("detail-box");
-    const singleNrs = normalizeSingleNrs(r.nrs);
-    const passTokens = parsePassTokens(r.passNo);
-
-    box.innerHTML = `
-      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong style="font-size:16px;">📄 工件紀錄詳情</strong>
-        <button type="button" id="btn-close-detail" style="background:#e2e8f0; padding:5px 10px;">✕</button>
-      </div>
-      <div class="badges" style="margin-bottom:8px;">
-        ${r.urgent ? `<span class="b b-urg">🚨 急件</span>` : ""}
-        <span class="b b-cat-${r.cat}">${CAT_TEXT[r.cat] || "特殊"}</span>
-        ${singleNrs ? `<span class="b b-nrs">NRS ${esc(singleNrs)}</span>` : (r.cat === "GENERAL" ? "" : `<span class="b b-nonrs">待補 NRS</span>`)}
-        ${passTokens.map(p => `<span class="b b-pass">放行 ${esc(p)}</span>`).join("")}
-      </div>
-      <div style="font-size:17px; font-weight:900; margin-bottom:6px;">${esc(r.plant)} ｜ ${esc(r.part)}</div>
-      <div style="font-size:13px; color:#475569; margin-bottom:10px; line-height:1.5;">
-        <div>建檔時間：${esc(r.createdAt)}</div>
-        ${r.returnDate ? `<div style="color:#6b21a8; font-weight:800; margin-top:4px;">🔔 回貨日期：${esc(r.returnDate)}（當日 07:00 日曆提醒）</div>` : ""}
-        ${r.note ? `<div style="color:#0f172a; margin-top:4px;">備註：${esc(r.note)}</div>` : ""}
-      </div>
-      ${r.photos && r.photos.length ? `
-        <div class="thumbs" style="margin-bottom:12px;">
-          ${r.photos.map((p, idx) => renderThumbHtml(p, r.id, idx)).join("")}
-        </div>
-      ` : `<div style="font-size:12px; color:#94a3b8; margin-bottom:12px;">尚無附圖</div>`}
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px;">
-        <button type="button" class="btn-copy-rec" data-copy-id="${r.id}">📋 複製文字</button>
-        <button type="button" class="btn-add-photo" data-edit-from-detail="${r.id}">✏️ 修改紀錄</button>
-      </div>
-    `;
-    document.getElementById("modal-detail").classList.add("open");
-  }
-
   function render() {
     const qRaw = document.getElementById("q-text").value.trim();
     const q = qRaw.toLowerCase();
@@ -1511,16 +1404,6 @@
       mGrp.daysMap.get(info.dayKey).items.push(r);
     });
 
-    if (!hasInitializedCollapse && allDayKeys.length > 0) {
-      const sortedAllDays = [...allDayKeys].sort((a, b) => b.localeCompare(a));
-      const todayKey = getTodayDateInputStr();
-      const defaultOpenDay = sortedAllDays.includes(todayKey) ? todayKey : sortedAllDays[0];
-      sortedAllDays.forEach(dk => {
-        if (dk !== defaultOpenDay) collapsedDays[dk] = true;
-      });
-      hasInitializedCollapse = true;
-    }
-
     summaryLine.style.display = "flex";
     document.getElementById("fold-summary").textContent =
       `顯示 ${filtered.length} 筆（${monthGroupsMap.size} 個月・${allDayKeys.length} 天）`;
@@ -1536,12 +1419,10 @@
           return (Number(b.ts) || 0) - (Number(a.ts) || 0);
         });
         const urgInDay = dayItems.filter(x => x.urgent).length;
-        // 搜尋或篩選時自動展開，方便直接瀏覽結果
-        const isCollapsed = !hasActiveFilter && Boolean(collapsedDays[dGrp.dayKey]);
+        // 習慣全部摺疊：只有在「輸入關鍵字搜尋」或「手動點開該日期」時才展開
+        const isCollapsed = !qRaw && !expandedDays[dGrp.dayKey];
 
-        const bodyHtml = viewMode === "compact"
-          ? dayItems.map(item => renderCompactRow(item, qRaw)).join("")
-          : dayItems.map(item => renderRecordCard(item, qRaw)).join("");
+        const bodyHtml = dayItems.map(item => renderRecordCard(item, qRaw)).join("");
 
         return `
           <div class="day-group ${isCollapsed ? "collapsed" : ""}" data-day-wrap="${esc(dGrp.dayKey)}">
@@ -1602,15 +1483,6 @@
     render();
   });
 
-  // 檢視模式（卡片 / 條列）
-  document.querySelectorAll("[data-view-mode]").forEach(btn => {
-    btn.addEventListener("click", () => {
-      viewMode = btn.dataset.viewMode;
-      document.querySelectorAll("[data-view-mode]").forEach(b => b.classList.toggle("active", b.dataset.viewMode === viewMode));
-      render();
-    });
-  });
-
   // 清除搜尋與重設所有篩選
   document.getElementById("btn-clear-q").addEventListener("click", () => {
     document.getElementById("q-text").value = "";
@@ -1627,15 +1499,15 @@
   });
 
   document.getElementById("btn-expand-all").addEventListener("click", () => {
-    collapsedDays = {};
+    records.forEach(r => {
+      const info = getRecordDateInfo(r);
+      expandedDays[info.dayKey] = true;
+    });
     render();
   });
 
   document.getElementById("btn-collapse-all").addEventListener("click", () => {
-    records.forEach(r => {
-      const info = getRecordDateInfo(r);
-      collapsedDays[info.dayKey] = true;
-    });
+    expandedDays = {};
     render();
   });
 
@@ -1994,7 +1866,6 @@
       createdAt: createdStr
     });
 
-    collapsedDays[dateVal] = false;
     if (selectedYear !== "ALL" && !dateVal.startsWith(selectedYear)) {
       selectedYear = "ALL";
     }
@@ -2047,10 +1918,10 @@
     const dayBtn = e.target.closest("[data-toggle-day]");
     if (dayBtn) {
       const dk = dayBtn.dataset.toggleDay;
-      collapsedDays[dk] = !collapsedDays[dk];
+      expandedDays[dk] = !expandedDays[dk];
       const wrap = document.querySelector(`[data-day-wrap="${CSS.escape(dk)}"]`);
       if (wrap) {
-        wrap.classList.toggle("collapsed", Boolean(collapsedDays[dk]));
+        wrap.classList.toggle("collapsed", !expandedDays[dk]);
       } else {
         render();
       }
@@ -2078,28 +1949,6 @@
       return;
     }
 
-    const detailRow = e.target.closest("[data-open-detail]");
-    if (detailRow) {
-      openDetailModal(detailRow.dataset.openDetail);
-    }
-  });
-
-  // 詳情視窗事件
-  document.getElementById("modal-detail").addEventListener("click", async (e) => {
-    if (e.target.id === "modal-detail" || e.target.id === "btn-close-detail" || e.target.id === "btn-close-detail-2") {
-      document.getElementById("modal-detail").classList.remove("open");
-      return;
-    }
-    const copyBtn = e.target.closest("[data-copy-id]");
-    if (copyBtn) {
-      await copyRecordText(copyBtn.dataset.copyId);
-      return;
-    }
-    const editBtn = e.target.closest("[data-edit-from-detail]");
-    if (editBtn) {
-      document.getElementById("modal-detail").classList.remove("open");
-      openEditModal(editBtn.dataset.editFromDetail);
-    }
   });
 
   // 全域 OCR 填入按鈕事件
@@ -2162,7 +2011,6 @@
       if (newDateVal && newDateVal !== oldInfo.dayKey) {
         nextTs = buildTimestampFromDateInput(newDateVal, nextTs);
         nextCreatedAt = formatCreatedAtFromTs(nextTs, true);
-        collapsedDays[newDateVal] = false;
       }
       return {
         ...r,
