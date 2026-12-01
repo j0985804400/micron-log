@@ -315,6 +315,7 @@
     .b { font-size: 12px; font-weight: 800; padding: 3px 8px; border-radius: 6px; }
     .b-nrs { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; font-family: monospace; font-size: 13px; }
     .b-pass { background: #e0f2fe; color: #0369a1; border: 1px solid #38bdf8; font-family: monospace; font-size: 13px; }
+    .b-ret { background: #f3e8ff; color: #6b21a8; border: 1px solid #c084fc; font-size: 12px; }
     .b-nonrs { background: #fee2e2; color: #b91c1c; border: 1px dashed #ef4444; }
     .b-urg { background: var(--red); color: #fff; }
     .b-cat-SPECIAL { background: #fee2e2; color: #b91c1c; }
@@ -485,9 +486,14 @@
           <input type="date" id="in-date" />
         </div>
         <div class="field">
-          <span class="label">備註</span>
-          <input type="text" id="in-note" placeholder="補充說明..." />
+          <span class="label">回貨日期（07:00 日曆提醒）</span>
+          <input type="date" id="in-return-date" />
         </div>
+      </div>
+
+      <div class="field">
+        <span class="label">備註</span>
+        <input type="text" id="in-note" placeholder="補充說明..." />
       </div>
 
       <div class="photo-bar">
@@ -620,9 +626,14 @@
         <input type="date" id="edit-date" />
       </div>
       <div class="field">
-        <span class="label">備註</span>
-        <input type="text" id="edit-note" placeholder="補充說明..." />
+        <span class="label">回貨日期（07:00 日曆提醒）</span>
+        <input type="date" id="edit-return-date" />
       </div>
+    </div>
+
+    <div class="field">
+      <span class="label">備註</span>
+      <input type="text" id="edit-note" placeholder="補充說明..." />
     </div>
 
     <div style="margin-bottom:12px;">
@@ -839,6 +850,11 @@
     const ref = fallbackTs ? new Date(fallbackTs) : new Date();
     const d = new Date(y, m, day, ref.getHours(), ref.getMinutes(), ref.getSeconds(), ref.getMilliseconds());
     return Number.isNaN(d.getTime()) ? (fallbackTs || Date.now()) : d.getTime();
+  }
+
+  function formatShortDate(dateStr) {
+    const m = String(dateStr || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    return m ? `${m[2]}/${m[3]}` : String(dateStr || "");
   }
 
   function formatCreatedAtFromTs(ts, isBackfill) {
@@ -1210,6 +1226,7 @@
       lines.push(`NRS：${rawNrs}`);
     }
     lines.push(`放行單：${passStr}`, `日期：${r.createdAt || ""}`);
+    if (r.returnDate) lines.push(`回貨日期：${r.returnDate}（07:00 提醒）`);
     if (r.note) lines.push(`備註：${r.note}`);
     return lines.join("\n");
   }
@@ -1276,6 +1293,7 @@
             ${r.urgent ? `<span class="b b-urg">🚨 急件</span>` : ""}
             ${nrsBadge}
             ${passBadges}
+            ${r.returnDate ? `<span class="b b-ret">🔔 回貨 ${esc(formatShortDate(r.returnDate))}</span>` : ""}
             <span class="b b-cat-${r.cat}">${CAT_TEXT[r.cat] || "特殊"}</span>
           </div>
           <button type="button" class="btn-del" data-del-id="${r.id}">刪除</button>
@@ -1319,6 +1337,7 @@
               ? `<span class="b b-nrs" style="padding:2px 6px;font-size:12px;">NRS ${highlightText(singleNrs, q)}</span>`
               : (r.cat === "GENERAL" ? "" : `<span class="b b-nonrs" style="padding:2px 6px;font-size:11px;">待補 NRS</span>`)
             }
+            ${r.returnDate ? `<span class="b b-ret" style="padding:2px 6px;font-size:11px;">🔔 回貨 ${esc(formatShortDate(r.returnDate))}</span>` : ""}
           </div>
           <div class="compact-part">${highlightText(r.plant, q)} ｜ ${highlightText(r.part, q)}</div>
           <div class="compact-meta">${highlightText(passSummary, q)}${r.note ? ` ・ ${highlightText(r.note, q)}` : ""}</div>
@@ -1352,6 +1371,7 @@
       <div style="font-size:17px; font-weight:900; margin-bottom:6px;">${esc(r.plant)} ｜ ${esc(r.part)}</div>
       <div style="font-size:13px; color:#475569; margin-bottom:10px; line-height:1.5;">
         <div>建檔時間：${esc(r.createdAt)}</div>
+        ${r.returnDate ? `<div style="color:#6b21a8; font-weight:800; margin-top:4px;">🔔 回貨日期：${esc(r.returnDate)}（當日 07:00 日曆提醒）</div>` : ""}
         ${r.note ? `<div style="color:#0f172a; margin-top:4px;">備註：${esc(r.note)}</div>` : ""}
       </div>
       ${r.photos && r.photos.length ? `
@@ -1445,7 +1465,7 @@
         if (selectedYear !== "ALL" && info.yearKey !== selectedYear) return false;
         if (selectedMonth !== "ALL" && info.monthNum !== selectedMonth) return false;
         if (q) {
-          const text = `${r.nrs || ""} ${r.passNo || ""} ${r.plant || ""} ${r.part || ""} ${r.note || ""} ${r.createdAt || ""}`.toLowerCase();
+          const text = `${r.nrs || ""} ${r.passNo || ""} ${r.plant || ""} ${r.part || ""} ${r.note || ""} ${r.createdAt || ""} ${r.returnDate || ""}`.toLowerCase();
           if (!text.includes(q)) return false;
         }
         return true;
@@ -1939,6 +1959,7 @@
     const nrs = selectedCat === "GENERAL" ? "" : normalizeSingleNrs(document.getElementById("in-nrs").value);
     const passNo = normalizePassListStr(document.getElementById("in-pass").value);
     const dateVal = document.getElementById("in-date").value || getTodayDateInputStr();
+    const returnDate = (document.getElementById("in-return-date").value || "").trim();
     const plant = document.getElementById("in-plant").value.trim() || "美光 F16";
     const part = document.getElementById("in-part").value.trim();
     const note = document.getElementById("in-note").value.trim();
@@ -1968,6 +1989,7 @@
       plant,
       part: part || "未填工件名稱（見照片）",
       note,
+      returnDate,
       photos: [...draftPhotos],
       createdAt: createdStr
     });
@@ -1986,6 +2008,7 @@
     document.getElementById("in-note").value = "";
     document.getElementById("in-urgent").checked = false;
     document.getElementById("in-date").value = getTodayDateInputStr();
+    document.getElementById("in-return-date").value = "";
     const inHint = document.getElementById("in-ocr-hint");
     inHint.classList.remove("show");
     inHint.innerHTML = "";
@@ -2007,6 +2030,7 @@
     document.getElementById("edit-pass").value = normalizePassListStr(r.passNo || "");
     const info = getRecordDateInfo(r);
     document.getElementById("edit-date").value = info.dayKey !== "0000-00-00" ? info.dayKey : getTodayDateInputStr();
+    document.getElementById("edit-return-date").value = r.returnDate || "";
     document.getElementById("edit-plant").value = r.plant || "美光 F16";
     document.getElementById("edit-part").value = r.part || "";
     document.getElementById("edit-note").value = r.note || "";
@@ -2124,6 +2148,7 @@
     const newNrs = editSelectedCat === "GENERAL" ? "" : normalizeSingleNrs(document.getElementById("edit-nrs").value);
     const newPass = normalizePassListStr(document.getElementById("edit-pass").value);
     const newDateVal = document.getElementById("edit-date").value;
+    const newReturnDate = (document.getElementById("edit-return-date").value || "").trim();
     const newPlant = document.getElementById("edit-plant").value.trim() || "美光 F16";
     const newPart = document.getElementById("edit-part").value.trim() || "未填工件名稱（見照片）";
     const newNote = document.getElementById("edit-note").value.trim();
@@ -2150,6 +2175,7 @@
         plant: newPlant,
         part: newPart,
         note: newNote,
+        returnDate: newReturnDate,
         photos: editPhotos
       };
     });
