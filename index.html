@@ -32,7 +32,9 @@
       position: sticky; top: 0; z-index: 30;
     }
     .header-title { font-size: 16px; font-weight: 800; letter-spacing: 0.3px; }
-    .header-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    .header-sub { font-size: 11px; color: #94a3b8; margin-top: 2px; cursor: pointer; }
+    .header-sub.syncing { color: #fde047; }
+    .header-sub.error { color: #fca5a5; text-decoration: underline; }
     .btn-cfg { background: #334155; color: #f8fafc; padding: 7px 11px; font-size: 12px; border-radius: 8px; flex-shrink: 0; }
 
     /* 頂部主分頁切換列 */
@@ -308,6 +310,7 @@
     .b-nrs { background: #fef3c7; color: #92400e; border: 1px solid #f59e0b; font-family: monospace; font-size: 13px; }
     .b-pass { background: #e0f2fe; color: #0369a1; border: 1px solid #38bdf8; font-family: monospace; font-size: 13px; }
     .b-ret { background: #f3e8ff; color: #6b21a8; border: 1px solid #c084fc; font-size: 12px; }
+    .b-sync { background: #fef9c3; color: #854d0e; border: 1px dashed #eab308; font-size: 11px; }
     .b-nonrs { background: #fee2e2; color: #b91c1c; border: 1px dashed #ef4444; }
     .b-urg { background: var(--red); color: #fff; }
     .b-cat-SPECIAL { background: #fee2e2; color: #b91c1c; }
@@ -700,10 +703,15 @@
   "use strict";
 
   const DB_KEY = "ktt_micron_simple_log_v1";
+  const QUEUE_KEY = "ktt_micron_sync_queue_v1";
   const URL_KEY = "ktt_micron_sheet_url_v1";
   const DEFAULT_SHEET_URL = "https://script.google.com/macros/s/AKfycbx4qJQwzNN7P8ILy502bZEcgkwumNBN7SJGjFjb-MmCbZpZ2Te4pMjhO4-MlRxcYRr4/exec";
 
   let records = [];
+  let syncQueue = [];          // [{ type: "upsert"|"delete", id: "R..." }]
+  let isSyncing = false;
+  let supportsIncremental = false;
+  let revCounter = Date.now();
   let activeMainTab = "add";
   let selectedCat = "SPECIAL";
   let draftPhotos = [];
@@ -916,11 +924,29 @@
     } catch (_) {
       records = [];
     }
+    try {
+      const q = JSON.parse(localStorage.getItem(QUEUE_KEY));
+      syncQueue = Array.isArray(q) ? q : [];
+    } catch (_) {
+      syncQueue = [];
+    }
   }
 
   function saveLocal() {
     try {
       localStorage.setItem(DB_KEY, JSON.stringify(records));
+    } catch (_) {
+      // 若本機空間不足（多筆未上傳大圖），先降級存不含 Base64 的快取，原圖仍保留在記憶體佇列等待上傳
+      try {
+        const slim = records.map(r => ({
+          ...r,
+          photos: Array.isArray(r.photos) ? r.photos.filter(p => typeof p === "string" && !p.startsWith("data:image/")) : []
+        }));
+        localStorage.setItem(DB_KEY, JSON.stringify(slim));
+      } catch (__) {}
+    }
+    try {
+      localStorage.setItem(QUEUE_KEY, JSON.stringify(syncQueue));
     } catch (_) {}
   }
 
@@ -929,8 +955,135 @@
     return saved || DEFAULT_SHEET_URL;
   }
 
-  function setStatus(txt) {
-    document.getElementById("sheet-status").textContent = txt;
+  function setStatus(txt, mode = "") {
+    const el = document.getElementById("sheet-status");
+    el.textContent = txt;
+    el.className = "header-sub" + (mode ? " " + mode : "");
+  }
+
+  function isRecordPendingSync(id) {
+    return syncQueue.some(job => job.id === id);
+  }
+
+  function enqueueSyncJob(type, id) {
+    if (!id) return;
+    if (type === "delete") {
+      syncQueue = syncQueue.filter(job => job.id !== id);
+      syncQueue.push({ type: "delete", id });
+    } else {
+      // 保留最前面若已在執行中的項目，避免覆蓋進行中的任務，其餘同 ID 重複 upsert 去重
+      const firstIsSameInFlight = isSyncing && syncQueue.length > 0 && syncQueue[0].id === id && syncQueue[0].type === "upsert";
+      const rest = syncQueue.slice(firstIsSameInFlight ? 1 : 0).filter(job => job.id !== id);
+      syncQueue = firstIsSameInFlight ? [syncQueue[0], ...rest, { type: "upsert", id }] : [...rest, { type: "upsert", id }];
+    }
+    saveLocal();
+    render();
+    processSyncQueue();
+  }
+
+  function sleepMs(ms) {
+    return new Promise(r => setTimeout(r, ms));
+  }
+
+  async function postJsonWithRetry(url, payload, maxAttempts = 3) {
+    let lastErr = null;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: JSON.stringify(payload)
+        });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        if (!data.ok) throw new Error(data.error || "寫入失敗");
+        return data;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts) {
+          await sleepMs(1500 * Math.pow(2, attempt - 1));
+        }
+      }
+    }
+    throw lastErr || new Error("網路連線異常");
+  }
+
+  async function processSyncQueue() {
+    if (isSyncing) return;
+    const url = getSheetUrl();
+    if (!url) {
+      setStatus("尚未綁定試算表（點右上角貼上網址）");
+      return;
+    }
+    if (!syncQueue.length) {
+      setStatus(supportsIncremental
+        ? "已連線 Google 試算表（極速增量・即時同步）"
+        : "已連線 Google 試算表（集中存照片集・即時同步）");
+      return;
+    }
+
+    isSyncing = true;
+    try {
+      while (syncQueue.length > 0) {
+        const job = syncQueue[0];
+        setStatus(`⏳ 背景同步中（剩餘 ${syncQueue.length} 筆）...`, "syncing");
+
+        if (supportsIncremental) {
+          if (job.type === "delete") {
+            await postJsonWithRetry(url, { action: "delete", id: job.id });
+            syncQueue.shift();
+          } else {
+            const target = records.find(r => r.id === job.id);
+            if (!target) {
+              syncQueue.shift();
+              continue;
+            }
+            const sentRev = target._rev || 0;
+            const cleanRec = { ...target };
+            delete cleanRec._rev;
+            const data = await postJsonWithRetry(url, { action: "upsert", record: cleanRec });
+            syncQueue.shift();
+            if (data.record && data.record.id) {
+              records = records.map(r => {
+                if (r.id !== data.record.id) return r;
+                if ((r._rev || 0) > sentRev) {
+                  // 同步期間使用者又改過同筆紀錄：保留最新本地修改，只回填日曆 ID
+                  return {
+                    ...r,
+                    calendarEventId: data.record.calendarEventId || r.calendarEventId || "",
+                    calendarSyncKey: data.record.calendarSyncKey || r.calendarSyncKey || ""
+                  };
+                }
+                return data.record;
+              });
+            }
+          }
+        } else {
+          // 向下相容舊版 Apps Script（避免未更新後端前誤送 upsert 導致資料異常）
+          const cleanAll = records.map(r => {
+            const c = { ...r };
+            delete c._rev;
+            return c;
+          });
+          const data = await postJsonWithRetry(url, { records: cleanAll });
+          syncQueue = [];
+          if (Array.isArray(data.records)) {
+            records = data.records;
+          }
+        }
+
+        saveLocal();
+        render();
+      }
+      setStatus(supportsIncremental
+        ? "✅ 已同步 Google 試算表（極速增量模式）"
+        : "✅ 已同步（建議更新 Apps Script 啟用極速同步）");
+    } catch (err) {
+      setStatus(`⚠️ 尚有 ${syncQueue.length} 筆待同步（點此重試）`, "error");
+      toast("背景同步暫停：" + (err.message || "請確認網路後點上方重試"));
+    } finally {
+      isSyncing = false;
+    }
   }
 
   async function syncFromSheet() {
@@ -946,50 +1099,49 @@
       const res = await fetch(url, { cache: "no-store" });
       const data = await res.json();
       if (data.ok && Array.isArray(data.records)) {
+        supportsIncremental = Number(data.apiVersion) >= 2;
+
         if (data.records.length > 0) {
-          records = data.records;
+          // 安全合併遠端紀錄與尚未上傳完畢的本機佇列
+          const pendingDeletes = new Set(syncQueue.filter(j => j.type === "delete").map(j => j.id));
+          const pendingUpserts = new Set(syncQueue.filter(j => j.type === "upsert").map(j => j.id));
+          const localById = new Map(records.map(r => [r.id, r]));
+
+          const merged = data.records
+            .filter(r => !pendingDeletes.has(r.id))
+            .map(r => pendingUpserts.has(r.id) && localById.has(r.id) ? localById.get(r.id) : r);
+
+          pendingUpserts.forEach(id => {
+            if (!merged.some(r => r.id === id) && localById.has(id)) {
+              merged.unshift(localById.get(id));
+            }
+          });
+
+          records = merged;
           saveLocal();
           render();
-        } else if (records.length > 0) {
-          await pushToSheet(url);
+        } else if (records.length > 0 && syncQueue.length === 0) {
+          // 試算表空白且本機有資料時，推送本機資料上雲
+          records.forEach(r => syncQueue.push({ type: "upsert", id: r.id }));
+          saveLocal();
         }
-        setStatus("已連線 Google 試算表（集中存照片集・即時同步）");
+
+        if (syncQueue.length > 0) {
+          processSyncQueue();
+        } else {
+          setStatus(supportsIncremental
+            ? "已連線 Google 試算表（極速增量・即時同步）"
+            : "已連線 Google 試算表（建議更新 Apps Script 加速）");
+        }
       } else {
         throw new Error("格式異常");
       }
     } catch (_) {
-      setStatus("試算表連線失敗（目前暫存於手機本機）");
-    }
-  }
-
-  async function pushToSheet(url) {
-    setStatus("正在寫入 Google 試算表與照片集...");
-    const res = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify({ records: records })
-    });
-    const data = await res.json();
-    if (data.ok && Array.isArray(data.records)) {
-      records = data.records;
-      saveLocal();
-      render();
-      setStatus("已連線 Google 試算表（集中存照片集・即時同步）");
-    } else {
-      throw new Error(data.error || "寫入失敗");
-    }
-  }
-
-  async function save() {
-    saveLocal();
-    render();
-    const url = getSheetUrl();
-    if (!url) return;
-    try {
-      await pushToSheet(url);
-    } catch (err) {
-      setStatus("寫入試算表失敗，已先存於本機");
-      toast("同步失敗：" + (err.message || "請檢查網址"));
+      if (syncQueue.length > 0) {
+        setStatus(`⚠️ 離線模式・尚有 ${syncQueue.length} 筆待同步（點此重試）`, "error");
+      } else {
+        setStatus("試算表連線失敗（目前暫存於手機本機）", "error");
+      }
     }
   }
 
@@ -1039,7 +1191,7 @@
       reader.onload = (e) => {
         const img = new Image();
         img.onload = () => {
-          const max = 2200;
+          const max = 1800;
           let w = img.width, h = img.height;
           if (w > max || h > max) {
             if (w > h) { h = Math.round(h * max / w); w = max; }
@@ -1051,7 +1203,7 @@
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = "high";
           ctx.drawImage(img, 0, 0, w, h);
-          resolve(c.toDataURL("image/jpeg", 0.92));
+          resolve(c.toDataURL("image/jpeg", 0.85));
         };
         img.src = e.target.result;
       };
@@ -1059,7 +1211,7 @@
     });
   }
 
-  function downscaleDataUrlForOcr(dataUrl, maxDim = 900, quality = 0.72) {
+  function downscaleDataUrlForOcr(dataUrl, maxDim = 800, quality = 0.70) {
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
@@ -1113,7 +1265,7 @@
 
     try {
       const lightPhotos = await Promise.all(
-        base64Photos.slice(0, 6).map(p => downscaleDataUrlForOcr(p, 900, 0.72))
+        base64Photos.slice(0, 6).map(p => downscaleDataUrlForOcr(p, 800, 0.70))
       );
 
       const res = await fetch(url, {
@@ -1256,6 +1408,7 @@
             ${passBadges}
             ${r.returnDate ? `<span class="b b-ret">🔔 回貨 ${esc(formatShortDate(r.returnDate))}</span>` : ""}
             <span class="b b-cat-${r.cat}">${CAT_TEXT[r.cat] || "特殊"}</span>
+            ${isRecordPendingSync(r.id) ? `<span class="b b-sync">⏳ 同步中</span>` : ""}
           </div>
           <button type="button" class="btn-del" data-del-id="${r.id}">刪除</button>
         </div>
@@ -1614,7 +1767,7 @@
     const sw = Math.max(20, Math.min(fullW - sx, Math.round(cropState.rw * fullW)));
     const sh = Math.max(20, Math.min(fullH - sy, Math.round(cropState.rh * fullH)));
 
-    const maxOut = 2200;
+    const maxOut = 1800;
     let ow = sw, oh = sh;
     if (ow > maxOut || oh > maxOut) {
       if (ow > oh) { oh = Math.round(oh * maxOut / ow); ow = maxOut; }
@@ -1627,7 +1780,7 @@
     octx.imageSmoothingEnabled = true;
     octx.imageSmoothingQuality = "high";
     octx.drawImage(temp, sx, sy, sw, sh, 0, 0, ow, oh);
-    return out.toDataURL("image/jpeg", 0.92);
+    return out.toDataURL("image/jpeg", 0.85);
   }
 
   function openCropModal(dataUrl) {
@@ -1851,8 +2004,10 @@
     const recordTs = buildTimestampFromDateInput(dateVal, Date.now());
     const createdStr = formatCreatedAtFromTs(recordTs, isBackfill);
 
+    const newId = "R" + Date.now() + "_" + Math.floor(Math.random() * 1000);
     records.unshift({
-      id: "R" + Date.now(),
+      id: newId,
+      _rev: ++revCounter,
       ts: recordTs,
       cat: selectedCat,
       urgent,
@@ -1885,8 +2040,8 @@
     inHint.innerHTML = "";
     draftPhotos = [];
     renderDraftThumbs();
-    await save();
-    toast(isBackfill ? `✅ 已補登 ${dateVal.slice(5).replace("-", "/")} 紀錄` : "✅ 已儲存紀錄");
+    enqueueSyncJob("upsert", newId);
+    toast(isBackfill ? `⚡ 已補登 ${dateVal.slice(5).replace("-", "/")}（背景同步中）` : "⚡ 已儲存（背景同步中）");
   });
 
   function openEditModal(recId) {
@@ -1937,9 +2092,10 @@
     const delBtn = e.target.closest("[data-del-id]");
     if (delBtn) {
       if (!confirm("確定刪除這筆紀錄？")) return;
-      records = records.filter(r => r.id !== delBtn.dataset.delId);
-      await save();
-      toast("已刪除");
+      const targetId = delBtn.dataset.delId;
+      records = records.filter(r => r.id !== targetId);
+      enqueueSyncJob("delete", targetId);
+      toast("⚡ 已刪除（背景同步中）");
       return;
     }
 
@@ -2014,6 +2170,7 @@
       }
       return {
         ...r,
+        _rev: ++revCounter,
         ts: nextTs,
         createdAt: nextCreatedAt,
         cat: editSelectedCat,
@@ -2027,9 +2184,10 @@
         photos: editPhotos
       };
     });
+    const updatedId = editingId;
     document.getElementById("modal-edit").classList.remove("open");
-    await save();
-    toast("✅ 已更新紀錄");
+    enqueueSyncJob("upsert", updatedId);
+    toast("⚡ 已更新（背景同步中）");
   });
 
   document.getElementById("btn-close-edit").addEventListener("click", () => {
@@ -2160,6 +2318,26 @@
   document.getElementById("btn-close-img").addEventListener("click", closeImgModal);
   modalImg.addEventListener("click", (e) => {
     if (e.target === modalImg) closeImgModal();
+  });
+
+  document.getElementById("sheet-status").addEventListener("click", () => {
+    if (syncQueue.length > 0 && !isSyncing) {
+      toast("🔄 重新嘗試背景同步...");
+      processSyncQueue();
+    } else if (!isSyncing) {
+      syncFromSheet();
+    }
+  });
+
+  window.addEventListener("online", () => {
+    if (syncQueue.length > 0) processSyncQueue();
+  });
+
+  window.addEventListener("beforeunload", (e) => {
+    if (syncQueue.length > 0 || isSyncing) {
+      e.preventDefault();
+      e.returnValue = "尚有照片正在背景同步中，確定要離開嗎？";
+    }
   });
 
   syncFromSheet();
