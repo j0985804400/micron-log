@@ -807,16 +807,16 @@
   }
 
   function buildTimestampFromDateInput(dateStr, fallbackTs) {
-    const todayStr = getTodayDateInputStr();
-    if (!dateStr || dateStr === todayStr) {
-      return fallbackTs || Date.now();
-    }
-    const parts = String(dateStr).split("-");
+    const parts = String(dateStr || "").split("-");
     if (parts.length !== 3) return fallbackTs || Date.now();
     const y = Number(parts[0]);
     const m = Number(parts[1]) - 1;
     const day = Number(parts[2]);
-    const ref = fallbackTs ? new Date(fallbackTs) : new Date();
+    if (!Number.isFinite(y) || !Number.isFinite(m) || !Number.isFinite(day)) {
+      return fallbackTs || Date.now();
+    }
+    const refTs = Number(fallbackTs);
+    const ref = (Number.isFinite(refTs) && refTs > 0) ? new Date(refTs) : new Date();
     const d = new Date(y, m, day, ref.getHours(), ref.getMinutes(), ref.getSeconds(), ref.getMilliseconds());
     return Number.isNaN(d.getTime()) ? (fallbackTs || Date.now()) : d.getTime();
   }
@@ -1047,7 +1047,6 @@
               records = records.map(r => {
                 if (r.id !== data.record.id) return r;
                 if ((r._rev || 0) > sentRev) {
-                  // 同步期間使用者又改過同筆紀錄：保留最新本地修改，只回填日曆 ID
                   return {
                     ...r,
                     calendarEventId: data.record.calendarEventId || r.calendarEventId || "",
@@ -1057,9 +1056,15 @@
                 return data.record;
               });
             }
+            if (data.calendarStatus === "synced") {
+              toast(`📅 已同步回貨提醒（${data.calendarName || "主日曆"} 07:00）`);
+            } else if (data.calendarStatus === "error") {
+              toast(`⚠️ 紀錄已存，但日曆寫入失敗：${data.calendarError || "請在 Apps Script 執行授權"}`);
+            }
           }
         } else {
           // 向下相容舊版 Apps Script（避免未更新後端前誤送 upsert 導致資料異常）
+          const hasAnyRet = records.some(r => String(r.returnDate || "").trim());
           const cleanAll = records.map(r => {
             const c = { ...r };
             delete c._rev;
@@ -1069,6 +1074,9 @@
           syncQueue = [];
           if (Array.isArray(data.records)) {
             records = data.records;
+          }
+          if (hasAnyRet) {
+            toast("⚠️ 後端 Apps Script 尚未更新部署，請先建立新版本部署才能寫入日曆");
           }
         }
 
@@ -1150,7 +1158,7 @@
     el.textContent = msg;
     el.style.display = "block";
     clearTimeout(el._t);
-    el._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+    el._t = setTimeout(() => { el.style.display = "none"; }, 3400);
   }
 
   function esc(s) {
@@ -1211,7 +1219,7 @@
     });
   }
 
-  function downscaleDataUrlForOcr(dataUrl, maxDim = 800, quality = 0.70) {
+  function downscaleDataUrlForOcr(dataUrl, maxDim = 1280, quality = 0.82) {
     return new Promise((resolve) => {
       const img = new Image();
       img.onload = () => {
@@ -1230,7 +1238,10 @@
         const c = document.createElement("canvas");
         c.width = w;
         c.height = h;
-        c.getContext("2d").drawImage(img, 0, 0, w, h);
+        const ctx = c.getContext("2d");
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        ctx.drawImage(img, 0, 0, w, h);
         resolve(c.toDataURL("image/jpeg", quality));
       };
       img.onerror = () => resolve(dataUrl);
@@ -1265,7 +1276,7 @@
 
     try {
       const lightPhotos = await Promise.all(
-        base64Photos.slice(0, 6).map(p => downscaleDataUrlForOcr(p, 800, 0.70))
+        base64Photos.slice(0, 6).map(p => downscaleDataUrlForOcr(p, 1280, 0.82))
       );
 
       const res = await fetch(url, {
@@ -1695,7 +1706,7 @@
     rotation: 0,      // 0 | 90 | 180 | 270
     enhanced: false,
     // 歸一化裁切框 (0..1)
-    rx: 0.04, ry: 0.04, rw: 0.92, rh: 0.92,
+    rx: 0, ry: 0, rw: 1, rh: 1,
     resolve: null
   };
 
@@ -1791,10 +1802,10 @@
         cropState.origDataUrl = dataUrl;
         cropState.rotation = 0;
         cropState.enhanced = false;
-        cropState.rx = 0.04;
-        cropState.ry = 0.04;
-        cropState.rw = 0.92;
-        cropState.rh = 0.92;
+        cropState.rx = 0;
+        cropState.ry = 0;
+        cropState.rw = 1;
+        cropState.rh = 1;
         cropState.resolve = resolve;
         btnCropEnhance.classList.remove("on");
         btnCropEnhance.textContent = "✨ 文件增強";
@@ -1875,7 +1886,7 @@
 
   document.getElementById("btn-crop-rotate").addEventListener("click", () => {
     cropState.rotation = (cropState.rotation + 90) % 360;
-    cropState.rx = 0.04; cropState.ry = 0.04; cropState.rw = 0.92; cropState.rh = 0.92;
+    cropState.rx = 0; cropState.ry = 0; cropState.rw = 1; cropState.rh = 1;
     renderCropCanvas();
   });
 
@@ -2159,6 +2170,8 @@
     const newNote = document.getElementById("edit-note").value.trim();
     const newUrgent = document.getElementById("edit-urgent").checked;
 
+    let dateMovedTo = "";
+    const todayStr = getTodayDateInputStr();
     records = records.map(r => {
       if (r.id !== editingId) return r;
       const oldInfo = getRecordDateInfo(r);
@@ -2166,7 +2179,8 @@
       let nextCreatedAt = r.createdAt;
       if (newDateVal && newDateVal !== oldInfo.dayKey) {
         nextTs = buildTimestampFromDateInput(newDateVal, nextTs);
-        nextCreatedAt = formatCreatedAtFromTs(nextTs, true);
+        nextCreatedAt = formatCreatedAtFromTs(nextTs, newDateVal !== todayStr);
+        dateMovedTo = newDateVal;
       }
       return {
         ...r,
@@ -2184,10 +2198,18 @@
         photos: editPhotos
       };
     });
+    if (dateMovedTo) {
+      if (selectedYear !== "ALL" && !dateMovedTo.startsWith(selectedYear)) {
+        selectedYear = "ALL";
+      }
+      if (selectedMonth !== "ALL" && dateMovedTo.slice(5, 7) !== selectedMonth) {
+        selectedMonth = "ALL";
+      }
+    }
     const updatedId = editingId;
     document.getElementById("modal-edit").classList.remove("open");
     enqueueSyncJob("upsert", updatedId);
-    toast("⚡ 已更新（背景同步中）");
+    toast(dateMovedTo ? `⚡ 已改期至 ${formatShortDate(dateMovedTo)}（背景同步中）` : "⚡ 已更新（背景同步中）");
   });
 
   document.getElementById("btn-close-edit").addEventListener("click", () => {
