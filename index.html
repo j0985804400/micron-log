@@ -144,17 +144,17 @@
       margin-bottom: 8px; font-size: 14px; font-weight: 800;
     }
     .crop-stage {
-      position: relative; width: 100%; flex: 1; min-height: 220px;
+      position: relative; width: 100%; flex: 1; min-height: 220px; padding: 18px;
       display: flex; align-items: center; justify-content: center;
       background: #020617; border-radius: 10px; overflow: hidden;
       touch-action: none; user-select: none; -webkit-user-select: none;
     }
     .crop-canvas-wrap {
-      position: relative; display: inline-block; line-height: 0; overflow: hidden;
+      position: relative; display: inline-block; line-height: 0;
       touch-action: none;
     }
     #crop-canvas {
-      display: block; max-width: 100%; max-height: 58vh; width: auto; height: auto;
+      display: block; max-width: 100%; max-height: 54vh; width: auto; height: auto;
     }
     .crop-box {
       position: absolute; border: 2px solid #38bdf8;
@@ -704,14 +704,18 @@
 
   const DB_KEY = "ktt_micron_simple_log_v1";
   const QUEUE_KEY = "ktt_micron_sync_queue_v1";
+  const API_VER_KEY = "ktt_micron_api_ver_v1";
   const URL_KEY = "ktt_micron_sheet_url_v1";
   const DEFAULT_SHEET_URL = "https://script.google.com/macros/s/AKfycbx4qJQwzNN7P8ILy502bZEcgkwumNBN7SJGjFjb-MmCbZpZ2Te4pMjhO4-MlRxcYRr4/exec";
 
   let records = [];
   let syncQueue = [];          // [{ type: "upsert"|"delete", id: "R..." }]
   let isSyncing = false;
-  let supportsIncremental = false;
+  let inFlightJob = null;
+  let initialSyncPromise = null;
+  let supportsIncremental = Number(localStorage.getItem(API_VER_KEY) || "0") >= 2;
   let revCounter = Date.now();
+  let ocrSessionSeq = { in: 0, edit: 0 };
   let activeMainTab = "add";
   let selectedCat = "SPECIAL";
   let draftPhotos = [];
@@ -747,11 +751,16 @@
   }
 
   function normalizeSingleNrs(raw) {
+    const cleanOne = (v) => String(v || "")
+      .replace(/^no\.?\s*/i, "")
+      .replace(/^nrs\s*[:：#-]?\s*/i, "")
+      .trim();
     if (Array.isArray(raw)) {
-      const first = raw.map(x => String(x || "").trim()).find(Boolean);
+      const first = raw.map(cleanOne).find(Boolean);
       return first || "";
     }
-    const tokens = String(raw || "")
+    const stripped = cleanOne(raw);
+    const tokens = stripped
       .split(/[,，、;；\s\/\n]+/)
       .map(s => s.trim())
       .filter(Boolean);
@@ -933,9 +942,11 @@
   }
 
   function saveLocal() {
+    let quotaHit = false;
     try {
       localStorage.setItem(DB_KEY, JSON.stringify(records));
     } catch (_) {
+      quotaHit = true;
       // 若本機空間不足（多筆未上傳大圖），先降級存不含 Base64 的快取，原圖仍保留在記憶體佇列等待上傳
       try {
         const slim = records.map(r => ({
@@ -948,6 +959,9 @@
     try {
       localStorage.setItem(QUEUE_KEY, JSON.stringify(syncQueue));
     } catch (_) {}
+    if (quotaHit && syncQueue.length > 0) {
+      toast("⚠️ 本機快取已滿，請勿關閉或重整網頁直到背景同步完成");
+    }
   }
 
   function getSheetUrl() {
@@ -962,20 +976,21 @@
   }
 
   function isRecordPendingSync(id) {
-    return syncQueue.some(job => job.id === id);
+    return (inFlightJob && inFlightJob.id === id) || syncQueue.some(job => job.id === id);
+  }
+
+  function removeJobRef(job) {
+    const idx = syncQueue.indexOf(job);
+    if (idx !== -1) syncQueue.splice(idx, 1);
   }
 
   function enqueueSyncJob(type, id) {
     if (!id) return;
-    if (type === "delete") {
-      syncQueue = syncQueue.filter(job => job.id !== id);
-      syncQueue.push({ type: "delete", id });
-    } else {
-      // 保留最前面若已在執行中的項目，避免覆蓋進行中的任務，其餘同 ID 重複 upsert 去重
-      const firstIsSameInFlight = isSyncing && syncQueue.length > 0 && syncQueue[0].id === id && syncQueue[0].type === "upsert";
-      const rest = syncQueue.slice(firstIsSameInFlight ? 1 : 0).filter(job => job.id !== id);
-      syncQueue = firstIsSameInFlight ? [syncQueue[0], ...rest, { type: "upsert", id }] : [...rest, { type: "upsert", id }];
-    }
+    // 永遠保留正在進行中的 inFlightJob，避免後續刪除/編輯把執行中任務頂掉而誤刪排隊任務
+    const keepHead = isSyncing && inFlightJob && syncQueue[0] === inFlightJob;
+    const head = keepHead ? [syncQueue[0]] : [];
+    const rest = syncQueue.slice(keepHead ? 1 : 0).filter(job => job.id !== id);
+    syncQueue = [...head, ...rest, { type, id }];
     saveLocal();
     render();
     processSyncQueue();
@@ -1015,6 +1030,11 @@
       setStatus("尚未綁定試算表（點右上角貼上網址）");
       return;
     }
+    // 若開頁初次讀取仍在進行中，先等讀取與 apiVersion 偵測完畢再執行寫入，避免誤判成舊版整包覆蓋
+    if (initialSyncPromise) {
+      try { await initialSyncPromise; } catch (_) {}
+    }
+    if (isSyncing) return;
     if (!syncQueue.length) {
       setStatus(supportsIncremental
         ? "已連線 Google 試算表（極速增量・即時同步）"
@@ -1026,29 +1046,44 @@
     try {
       while (syncQueue.length > 0) {
         const job = syncQueue[0];
+        inFlightJob = job;
         setStatus(`⏳ 背景同步中（剩餘 ${syncQueue.length} 筆）...`, "syncing");
 
         if (supportsIncremental) {
           if (job.type === "delete") {
             await postJsonWithRetry(url, { action: "delete", id: job.id });
-            syncQueue.shift();
+            removeJobRef(job);
           } else {
             const target = records.find(r => r.id === job.id);
             if (!target) {
-              syncQueue.shift();
+              removeJobRef(job);
               continue;
             }
             const sentRev = target._rev || 0;
+            const sentPhotos = Array.isArray(target.photos) ? [...target.photos] : [];
             const cleanRec = { ...target };
             delete cleanRec._rev;
             const data = await postJsonWithRetry(url, { action: "upsert", record: cleanRec });
-            syncQueue.shift();
+            removeJobRef(job);
             if (data.record && data.record.id) {
+              // 建立「原 Base64 -> 已上傳 Drive URL」對照表，避免並發編輯時重複上傳同一張照片
+              const uploadedMap = new Map();
+              const returnedPhotos = Array.isArray(data.record.photos) ? data.record.photos : [];
+              sentPhotos.forEach((rawP, idx) => {
+                if (typeof rawP === "string" && rawP.startsWith("data:image/") && returnedPhotos[idx]) {
+                  uploadedMap.set(rawP, returnedPhotos[idx]);
+                }
+              });
+
               records = records.map(r => {
                 if (r.id !== data.record.id) return r;
                 if ((r._rev || 0) > sentRev) {
+                  const patchedPhotos = Array.isArray(r.photos)
+                    ? r.photos.map(p => uploadedMap.get(p) || p)
+                    : [];
                   return {
                     ...r,
+                    photos: patchedPhotos,
                     calendarEventId: data.record.calendarEventId || r.calendarEventId || "",
                     calendarSyncKey: data.record.calendarSyncKey || r.calendarSyncKey || ""
                   };
@@ -1063,7 +1098,8 @@
             }
           }
         } else {
-          // 向下相容舊版 Apps Script（避免未更新後端前誤送 upsert 導致資料異常）
+          // 向下相容舊版 Apps Script：僅移除本次快照前已排隊的任務，保留期間新增任務
+          const batchSnapshot = [...syncQueue];
           const hasAnyRet = records.some(r => String(r.returnDate || "").trim());
           const cleanAll = records.map(r => {
             const c = { ...r };
@@ -1071,8 +1107,8 @@
             return c;
           });
           const data = await postJsonWithRetry(url, { records: cleanAll });
-          syncQueue = [];
-          if (Array.isArray(data.records)) {
+          batchSnapshot.forEach(removeJobRef);
+          if (Array.isArray(data.records) && syncQueue.length === 0) {
             records = data.records;
           }
           if (hasAnyRet) {
@@ -1080,6 +1116,7 @@
           }
         }
 
+        inFlightJob = null;
         saveLocal();
         render();
       }
@@ -1090,6 +1127,7 @@
       setStatus(`⚠️ 尚有 ${syncQueue.length} 筆待同步（點此重試）`, "error");
       toast("背景同步暫停：" + (err.message || "請確認網路後點上方重試"));
     } finally {
+      inFlightJob = null;
       isSyncing = false;
     }
   }
@@ -1102,54 +1140,63 @@
       setStatus("尚未綁定試算表（點右上角貼上網址）");
       return;
     }
-    try {
-      setStatus("正在從 Google 試算表讀取...");
-      const res = await fetch(url, { cache: "no-store" });
-      const data = await res.json();
-      if (data.ok && Array.isArray(data.records)) {
-        supportsIncremental = Number(data.apiVersion) >= 2;
+    const runner = (async () => {
+      try {
+        setStatus("正在從 Google 試算表讀取...");
+        const res = await fetch(url, { cache: "no-store" });
+        const data = await res.json();
+        if (data.ok && Array.isArray(data.records)) {
+          const ver = Number(data.apiVersion) || 1;
+          supportsIncremental = ver >= 2;
+          try { localStorage.setItem(API_VER_KEY, String(ver)); } catch (_) {}
 
-        if (data.records.length > 0) {
-          // 安全合併遠端紀錄與尚未上傳完畢的本機佇列
-          const pendingDeletes = new Set(syncQueue.filter(j => j.type === "delete").map(j => j.id));
-          const pendingUpserts = new Set(syncQueue.filter(j => j.type === "upsert").map(j => j.id));
-          const localById = new Map(records.map(r => [r.id, r]));
+          if (data.records.length > 0) {
+            const pendingDeletes = new Set(syncQueue.filter(j => j.type === "delete").map(j => j.id));
+            const pendingUpserts = new Set(syncQueue.filter(j => j.type === "upsert").map(j => j.id));
+            const localById = new Map(records.map(r => [r.id, r]));
 
-          const merged = data.records
-            .filter(r => !pendingDeletes.has(r.id))
-            .map(r => pendingUpserts.has(r.id) && localById.has(r.id) ? localById.get(r.id) : r);
+            const merged = data.records
+              .filter(r => !pendingDeletes.has(r.id))
+              .map(r => pendingUpserts.has(r.id) && localById.has(r.id) ? localById.get(r.id) : r);
 
-          pendingUpserts.forEach(id => {
-            if (!merged.some(r => r.id === id) && localById.has(id)) {
-              merged.unshift(localById.get(id));
-            }
-          });
+            pendingUpserts.forEach(id => {
+              if (!merged.some(r => r.id === id) && localById.has(id)) {
+                merged.unshift(localById.get(id));
+              }
+            });
 
-          records = merged;
-          saveLocal();
-          render();
-        } else if (records.length > 0 && syncQueue.length === 0) {
-          // 試算表空白且本機有資料時，推送本機資料上雲
-          records.forEach(r => syncQueue.push({ type: "upsert", id: r.id }));
-          saveLocal();
-        }
+            records = merged;
+            saveLocal();
+            render();
+          } else if (records.length > 0 && syncQueue.length === 0) {
+            records.forEach(r => syncQueue.push({ type: "upsert", id: r.id }));
+            saveLocal();
+          }
 
-        if (syncQueue.length > 0) {
-          processSyncQueue();
+          if (syncQueue.length === 0) {
+            setStatus(supportsIncremental
+              ? "已連線 Google 試算表（極速增量・即時同步）"
+              : "已連線 Google 試算表（建議更新 Apps Script 加速）");
+          }
         } else {
-          setStatus(supportsIncremental
-            ? "已連線 Google 試算表（極速增量・即時同步）"
-            : "已連線 Google 試算表（建議更新 Apps Script 加速）");
+          throw new Error("格式異常");
         }
-      } else {
-        throw new Error("格式異常");
+      } catch (_) {
+        if (syncQueue.length > 0) {
+          setStatus(`⚠️ 離線模式・尚有 ${syncQueue.length} 筆待同步（點此重試）`, "error");
+        } else {
+          setStatus("試算表連線失敗（目前暫存於手機本機）", "error");
+        }
       }
-    } catch (_) {
-      if (syncQueue.length > 0) {
-        setStatus(`⚠️ 離線模式・尚有 ${syncQueue.length} 筆待同步（點此重試）`, "error");
-      } else {
-        setStatus("試算表連線失敗（目前暫存於手機本機）", "error");
-      }
+    })();
+
+    initialSyncPromise = runner;
+    await runner;
+    if (initialSyncPromise === runner) {
+      initialSyncPromise = null;
+    }
+    if (syncQueue.length > 0) {
+      processSyncQueue();
     }
   }
 
@@ -1196,22 +1243,28 @@
   function compressImage(file) {
     return new Promise((resolve) => {
       const reader = new FileReader();
+      reader.onerror = () => resolve(null);
       reader.onload = (e) => {
         const img = new Image();
+        img.onerror = () => resolve(null);
         img.onload = () => {
-          const max = 1800;
-          let w = img.width, h = img.height;
-          if (w > max || h > max) {
-            if (w > h) { h = Math.round(h * max / w); w = max; }
-            else { w = Math.round(w * max / h); h = max; }
+          try {
+            const max = 1800;
+            let w = img.width, h = img.height;
+            if (w > max || h > max) {
+              if (w > h) { h = Math.round(h * max / w); w = max; }
+              else { w = Math.round(w * max / h); h = max; }
+            }
+            const c = document.createElement("canvas");
+            c.width = w; c.height = h;
+            const ctx = c.getContext("2d");
+            ctx.imageSmoothingEnabled = true;
+            ctx.imageSmoothingQuality = "high";
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(c.toDataURL("image/jpeg", 0.85));
+          } catch (_) {
+            resolve(null);
           }
-          const c = document.createElement("canvas");
-          c.width = w; c.height = h;
-          const ctx = c.getContext("2d");
-          ctx.imageSmoothingEnabled = true;
-          ctx.imageSmoothingQuality = "high";
-          ctx.drawImage(img, 0, 0, w, h);
-          resolve(c.toDataURL("image/jpeg", 0.85));
         };
         img.src = e.target.result;
       };
@@ -1267,6 +1320,7 @@
       return;
     }
 
+    const mySession = ++ocrSessionSeq[mode];
     const isGeneral = (mode === "in" ? selectedCat : editSelectedCat) === "GENERAL";
     btnOcr.disabled = true;
     hintEl.classList.add("show");
@@ -1288,6 +1342,7 @@
         })
       });
       const data = await res.json();
+      if (mySession !== ocrSessionSeq[mode]) return;
       if (!data.ok) throw new Error(data.error || "辨識失敗");
 
       const nrsList = isGeneral ? [] : parsePassTokens(data.nrsList || data.nrs || []);
@@ -1327,9 +1382,12 @@
         ? `✨ 偵測到 ${passList.length} 張放行單`
         : `✨ 偵測到 ${nrsList.length} 組 NRS、${passList.length} 張放行單`);
     } catch (err) {
+      if (mySession !== ocrSessionSeq[mode]) return;
       hintEl.innerHTML = `⚠️ 單號偵測失敗：${esc(err.message || "請檢查 Apps Script 設定與部署版本")}`;
     } finally {
-      btnOcr.disabled = false;
+      if (mySession === ocrSessionSeq[mode]) {
+        btnOcr.disabled = false;
+      }
     }
   }
 
@@ -1910,9 +1968,14 @@
     const files = Array.from(fileList || []);
     if (!files.length) return;
     const newlyAdded = [];
+    let failedCount = 0;
     if (files.length === 1) {
       // 單張拍照或選圖：自動開啟裁切與掃描增強視窗
       const compressed = await compressImage(files[0]);
+      if (!compressed) {
+        toast("⚠️ 無法讀取這張照片格式，請重新拍攝或換一張");
+        return;
+      }
       const finalImg = await openCropModal(compressed);
       if (finalImg) {
         targetList.push(finalImg);
@@ -1922,8 +1985,15 @@
       // 多張批次選圖：直接入列（每張縮圖左下角附 ✂️ 可隨時單張裁切）
       for (const f of files) {
         const compressed = await compressImage(f);
+        if (!compressed) {
+          failedCount += 1;
+          continue;
+        }
         targetList.push(compressed);
         newlyAdded.push(compressed);
+      }
+      if (failedCount > 0) {
+        toast(`⚠️ 有 ${failedCount} 張照片格式不支援已略過`);
       }
     }
     renderFn();
@@ -2046,6 +2116,8 @@
     document.getElementById("in-urgent").checked = false;
     document.getElementById("in-date").value = getTodayDateInputStr();
     document.getElementById("in-return-date").value = "";
+    ocrSessionSeq.in += 1;
+    document.getElementById("btn-in-ocr").disabled = false;
     const inHint = document.getElementById("in-ocr-hint");
     inHint.classList.remove("show");
     inHint.innerHTML = "";
@@ -2072,6 +2144,8 @@
     document.getElementById("edit-part").value = r.part || "";
     document.getElementById("edit-note").value = r.note || "";
     editPhotos = [...(r.photos || [])];
+    ocrSessionSeq.edit += 1;
+    document.getElementById("btn-edit-ocr").disabled = false;
     const editHint = document.getElementById("edit-ocr-hint");
     editHint.classList.remove("show");
     editHint.innerHTML = "";
@@ -2207,12 +2281,18 @@
       }
     }
     const updatedId = editingId;
+    ocrSessionSeq.edit += 1;
+    document.getElementById("btn-edit-ocr").disabled = false;
+    editingId = null;
     document.getElementById("modal-edit").classList.remove("open");
     enqueueSyncJob("upsert", updatedId);
     toast(dateMovedTo ? `⚡ 已改期至 ${formatShortDate(dateMovedTo)}（背景同步中）` : "⚡ 已更新（背景同步中）");
   });
 
   document.getElementById("btn-close-edit").addEventListener("click", () => {
+    ocrSessionSeq.edit += 1;
+    document.getElementById("btn-edit-ocr").disabled = false;
+    editingId = null;
     document.getElementById("modal-edit").classList.remove("open");
   });
 
@@ -2228,6 +2308,7 @@
   document.getElementById("btn-save-cfg").addEventListener("click", async () => {
     const u = document.getElementById("cfg-url").value.trim();
     localStorage.setItem(URL_KEY, u);
+    try { localStorage.removeItem(API_VER_KEY); } catch (_) {}
     document.getElementById("modal-cfg").classList.remove("open");
     await syncFromSheet();
     toast("已儲存試算表設定");
@@ -2296,6 +2377,7 @@
   }
 
   bigImg.addEventListener("error", () => {
+    if (!modalImg.classList.contains("open") || !bigImg.getAttribute("src")) return;
     candidateIdx += 1;
     tryLoadCandidate();
   });
@@ -2333,7 +2415,7 @@
   function closeImgModal() {
     setImgZoom(false);
     modalImg.classList.remove("open");
-    bigImg.src = "";
+    bigImg.removeAttribute("src");
     fallbackMsg.classList.remove("show");
   }
 
