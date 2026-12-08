@@ -717,6 +717,8 @@
   let revCounter = Date.now();
   let ocrSessionSeq = { in: 0, edit: 0 };
   let activeMainTab = "add";
+  let lastAutoDate = "";
+  let userPickedInDate = false;
   let selectedCat = "SPECIAL";
   let draftPhotos = [];
 
@@ -742,6 +744,9 @@
 
   function switchMainTab(tabName) {
     activeMainTab = tabName === "list" ? "list" : "add";
+    if (activeMainTab === "add") {
+      syncTodayDateIfNeeded();
+    }
     document.querySelectorAll("[data-main-tab]").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.mainTab === activeMainTab);
     });
@@ -813,6 +818,35 @@
     const m = String(d.getMonth() + 1).padStart(2, "0");
     const day = String(d.getDate()).padStart(2, "0");
     return `${y}-${m}-${day}`;
+  }
+
+  function isAddFormEmpty() {
+    const nrs = (document.getElementById("in-nrs").value || "").trim();
+    const pass = (document.getElementById("in-pass").value || "").trim();
+    const part = (document.getElementById("in-part").value || "").trim();
+    const note = (document.getElementById("in-note").value || "").trim();
+    const ret = (document.getElementById("in-return-date").value || "").trim();
+    return !nrs && !pass && !part && !note && !ret && draftPhotos.length === 0;
+  }
+
+  function syncTodayDateIfNeeded(force = false) {
+    const el = document.getElementById("in-date");
+    if (!el) return;
+    const today = getTodayDateInputStr();
+    const dayRolledOver = Boolean(lastAutoDate) && lastAutoDate !== today;
+
+    // 強制重設、欄位空白、尚未手動改過日期、原本就跟著舊的「今天」、或跨天且表單為空時，一律更新到最新今天
+    if (
+      force ||
+      !el.value ||
+      !userPickedInDate ||
+      el.value === lastAutoDate ||
+      (dayRolledOver && isAddFormEmpty())
+    ) {
+      el.value = today;
+      userPickedInDate = false;
+    }
+    lastAutoDate = today;
   }
 
   function buildTimestampFromDateInput(dateStr, fallbackTs) {
@@ -2058,7 +2092,11 @@
     }
   });
 
-  document.getElementById("in-date").value = getTodayDateInputStr();
+  document.getElementById("in-date").addEventListener("change", (e) => {
+    const val = (e.target.value || "").trim();
+    userPickedInDate = Boolean(val) && val !== getTodayDateInputStr();
+  });
+  syncTodayDateIfNeeded(true);
   syncNrsFieldVisibility("in", selectedCat);
 
   document.getElementById("btn-save").addEventListener("click", async () => {
@@ -2114,7 +2152,7 @@
     document.getElementById("in-part").value = "";
     document.getElementById("in-note").value = "";
     document.getElementById("in-urgent").checked = false;
-    document.getElementById("in-date").value = getTodayDateInputStr();
+    syncTodayDateIfNeeded(true);
     document.getElementById("in-return-date").value = "";
     ocrSessionSeq.in += 1;
     document.getElementById("btn-in-ocr").disabled = false;
@@ -2437,6 +2475,16 @@
     if (syncQueue.length > 0) processSyncQueue();
   });
 
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      syncTodayDateIfNeeded();
+    }
+  });
+
+  window.addEventListener("focus", () => syncTodayDateIfNeeded());
+  window.addEventListener("pageshow", () => syncTodayDateIfNeeded());
+  setInterval(() => syncTodayDateIfNeeded(), 60000);
+
   window.addEventListener("beforeunload", (e) => {
     if (syncQueue.length > 0 || isSyncing) {
       e.preventDefault();
@@ -2448,4 +2496,5 @@
 })();
 </script>
 </body>
+
 </html>
