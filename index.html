@@ -320,9 +320,10 @@
 
     .item-main { font-size: 16px; font-weight: 800; margin-bottom: 4px; }
     .item-sub { font-size: 13px; color: #475569; margin-bottom: 6px; }
-    .item-actions { display: grid; grid-template-columns: 1fr auto; gap: 8px; margin-top: 8px; }
-    .btn-add-photo { background: #f1f5f9; color: #1e293b; border: 1.5px solid var(--border); padding: 9px 10px; font-size: 13px; }
-    .btn-copy-rec { background: #eff6ff; color: var(--blue); border: 1.5px solid #bfdbfe; padding: 9px 12px; font-size: 13px; white-space: nowrap; }
+    .item-actions { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
+    .btn-add-photo { flex: 1; background: #f1f5f9; color: #1e293b; border: 1.5px solid var(--border); padding: 9px 10px; font-size: 13px; white-space: nowrap; }
+    .btn-dl-rec { background: #ecfdf5; color: #047857; border: 1.5px solid #6ee7b7; padding: 9px 11px; font-size: 13px; white-space: nowrap; }
+    .btn-copy-rec { background: #eff6ff; color: var(--blue); border: 1.5px solid #bfdbfe; padding: 9px 11px; font-size: 13px; white-space: nowrap; }
     .btn-del { background: transparent; color: #94a3b8; font-size: 12px; padding: 4px 6px; flex-shrink: 0; }
 
     mark.hl {
@@ -371,9 +372,12 @@
     .img-modal-actions {
       display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin-top: 10px;
     }
+    .btn-dl-img {
+      background: #059669; color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 800;
+    }
     .btn-open-orig {
       display: inline-block; background: #2563eb; color: #fff; text-decoration: none;
-      padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 700;
+      padding: 8px 12px; border-radius: 8px; font-size: 13px; font-weight: 700;
     }
     .btn-retry-img {
       background: #0f766e; color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 13px;
@@ -653,9 +657,10 @@
     <div class="img-modal-actions">
       <button type="button" class="btn-nav-img" id="btn-prev-img">◀ 上一張</button>
       <button type="button" class="btn-nav-img" id="btn-next-img">下一張 ▶</button>
+      <button type="button" class="btn-dl-img" id="btn-dl-img">⬇️ 下載原圖</button>
       <button type="button" class="btn-retry-img" id="btn-zoom-img">🔍 放大</button>
       <button type="button" class="btn-retry-img" id="btn-retry-img">重載</button>
-      <a id="btn-open-orig" class="btn-open-orig" href="#" target="_blank" rel="noopener noreferrer">開 Drive 原圖</a>
+      <a id="btn-open-orig" class="btn-open-orig" href="#" target="_blank" rel="noopener noreferrer">Drive 檢視</a>
       <button type="button" class="btn-close-img" id="btn-close-img">關閉</button>
     </div>
   </div>
@@ -959,6 +964,88 @@
     const driveId = extractDriveId(url);
     if (driveId) return `https://drive.google.com/file/d/${driveId}/view`;
     return url;
+  }
+
+  function toDriveDownloadUrl(url) {
+    if (typeof url !== "string" || !url) return "";
+    if (url.startsWith("data:image/")) return url;
+    const driveId = extractDriveId(url);
+    if (driveId) return `https://drive.google.com/uc?export=download&id=${driveId}`;
+    return url;
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const parts = String(dataUrl || "").split(",");
+    if (parts.length < 2) return null;
+    const mimeMatch = parts[0].match(/data:(image\/[a-zA-Z0-9.+-]+);base64/);
+    const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+    const bin = atob(parts[1]);
+    const len = bin.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return new Blob([bytes], { type: mime });
+  }
+
+  function buildPhotoFileName(rec, idx) {
+    const num = (Number(idx) || 0) + 1;
+    if (!rec) return `美光單據_${num}.jpg`;
+    const parts = [];
+    const nrs = normalizeSingleNrs(rec.nrs);
+    const passes = parsePassTokens(rec.passNo);
+    if (nrs) parts.push(`NRS${nrs}`);
+    if (passes.length > 0) parts.push(`放行${passes[0]}`);
+    if (!parts.length && rec.part) parts.push(rec.part.slice(0, 16));
+    const prefix = (parts.join("_") || "美光單據").replace(/[\\/:*?"<>|\s]+/g, "_");
+    return `${prefix}_${num}.jpg`;
+  }
+
+  function downloadPhoto(rawUrl, fileName) {
+    if (typeof rawUrl !== "string" || !rawUrl) {
+      toast("⚠️ 找不到可下載的照片");
+      return;
+    }
+    const safeName = fileName || "美光單據.jpg";
+
+    // 本機 Base64 照片（尚未上傳或剛拍完）：轉 Blob 原畫質直接存檔
+    if (rawUrl.startsWith("data:image/")) {
+      try {
+        const blob = dataUrlToBlob(rawUrl);
+        if (!blob) throw new Error("圖片格式異常");
+        const ext = blob.type.includes("png") ? ".png" : ".jpg";
+        const finalName = safeName.replace(/\.(jpg|jpeg|png)$/i, "") + ext;
+        const blobUrl = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = finalName;
+        a.style.display = "none";
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 4000);
+        toast(`⬇️ 已下載原圖（${finalName}）`);
+      } catch (err) {
+        toast("⚠️ 本機下載失敗：" + (err.message || "請重試"));
+      }
+      return;
+    }
+
+    // Google Drive 雲端原圖：呼叫 export=download 直接下載原始上傳 JPG（不經過縮圖壓縮）
+    const dlUrl = toDriveDownloadUrl(rawUrl);
+    if (!dlUrl) {
+      toast("⚠️ 無法解析原圖下載網址");
+      return;
+    }
+    const a = document.createElement("a");
+    a.href = dlUrl;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    toast("⬇️ 正在下載雲端高畫質原圖...");
   }
 
   function loadLocal() {
@@ -1529,7 +1616,8 @@
         ` : ""}
 
         <div class="item-actions">
-          <button type="button" class="btn-add-photo" data-edit-id="${r.id}">✏️ 修改 / 補單・照片</button>
+          <button type="button" class="btn-add-photo" data-edit-id="${r.id}">✏️ 修改 / 補單</button>
+          ${r.photos && r.photos.length ? `<button type="button" class="btn-dl-rec" data-dl-rec="${r.id}">⬇️ 下載${r.photos.length > 1 ? `(${r.photos.length})` : ""}</button>` : ""}
           <button type="button" class="btn-copy-rec" data-copy-id="${r.id}">📋 複製</button>
         </div>
       </div>
@@ -2206,6 +2294,22 @@
       return;
     }
 
+    const dlBtn = e.target.closest("[data-dl-rec]");
+    if (dlBtn) {
+      const rec = records.find(x => x.id === dlBtn.dataset.dlRec);
+      if (!rec || !Array.isArray(rec.photos) || !rec.photos.length) {
+        toast("這筆紀錄目前沒有照片");
+        return;
+      }
+      if (rec.photos.length === 1) {
+        downloadPhoto(rec.photos[0], buildPhotoFileName(rec, 0));
+      } else {
+        openGallery(rec.photos, 0, rec);
+        toast(`共 ${rec.photos.length} 張照片，請按下方「⬇️ 下載原圖」並切換下一張`);
+      }
+      return;
+    }
+
     const copyBtn = e.target.closest("[data-copy-id]");
     if (copyBtn) {
       await copyRecordText(copyBtn.dataset.copyId);
@@ -2358,16 +2462,33 @@
   const btnOpenOrig = document.getElementById("btn-open-orig");
   const fallbackMsg = document.getElementById("img-fallback-msg");
   const imgViewport = document.getElementById("img-viewport");
+  const imgTitleEl = document.getElementById("img-modal-title");
   const imgCounter = document.getElementById("img-modal-counter");
   const btnPrevImg = document.getElementById("btn-prev-img");
   const btnNextImg = document.getElementById("btn-next-img");
+  const btnDlImg = document.getElementById("btn-dl-img");
   const btnZoomImg = document.getElementById("btn-zoom-img");
 
   let galleryList = [];
   let galleryIdx = 0;
+  let galleryRec = null;
   let activeCandidates = [];
   let candidateIdx = 0;
   let isImgZoomed = false;
+
+  function openGallery(list, startIdx, recObj = null) {
+    galleryList = Array.isArray(list) ? [...list] : [];
+    galleryRec = recObj || null;
+    if (!galleryList.length) return;
+    if (recObj) {
+      const nrs = normalizeSingleNrs(recObj.nrs);
+      imgTitleEl.textContent = nrs ? `NRS ${nrs}｜${recObj.part || "單據"}` : (recObj.part || "單據照片預覽");
+    } else {
+      imgTitleEl.textContent = "單據照片預覽";
+    }
+    modalImg.classList.add("open");
+    loadGalleryPhoto(startIdx || 0);
+  }
 
   function setImgZoom(flag) {
     isImgZoomed = Boolean(flag);
@@ -2433,19 +2554,23 @@
     const gId = img.dataset.gallery;
     const gIdx = Number(img.dataset.gidx || 0);
     if (gId === "__draft__") {
-      galleryList = [...draftPhotos];
+      openGallery(draftPhotos, gIdx, null);
     } else if (gId === "__edit__") {
-      galleryList = [...editPhotos];
+      const rec = records.find(x => x.id === editingId) || null;
+      openGallery(editPhotos, gIdx, rec);
     } else {
-      const rec = records.find(x => x.id === gId);
-      galleryList = (rec && Array.isArray(rec.photos) && rec.photos.length) ? [...rec.photos] : [img.dataset.raw];
+      const rec = records.find(x => x.id === gId) || null;
+      const list = (rec && Array.isArray(rec.photos) && rec.photos.length) ? rec.photos : [img.dataset.raw];
+      openGallery(list, gIdx, rec);
     }
-    modalImg.classList.add("open");
-    loadGalleryPhoto(gIdx);
   });
 
   btnPrevImg.addEventListener("click", () => loadGalleryPhoto(galleryIdx - 1));
   btnNextImg.addEventListener("click", () => loadGalleryPhoto(galleryIdx + 1));
+  btnDlImg.addEventListener("click", () => {
+    const rawUrl = galleryList[galleryIdx];
+    downloadPhoto(rawUrl, buildPhotoFileName(galleryRec, galleryIdx));
+  });
   btnZoomImg.addEventListener("click", () => setImgZoom(!isImgZoomed));
   bigImg.addEventListener("click", () => setImgZoom(!isImgZoomed));
   document.getElementById("btn-retry-img").addEventListener("click", () => loadGalleryPhoto(galleryIdx));
