@@ -467,7 +467,7 @@
           <input type="date" id="in-date" />
         </div>
         <div class="field">
-          <span class="label">回貨日期（07:00 日曆提醒）</span>
+          <span class="label">回貨日期（06:30 日曆提醒）</span>
           <input type="date" id="in-return-date" />
         </div>
       </div>
@@ -595,7 +595,7 @@
         <input type="date" id="edit-date" />
       </div>
       <div class="field">
-        <span class="label">回貨日期（07:00 日曆提醒）</span>
+        <span class="label">回貨日期（06:30 日曆提醒）</span>
         <input type="date" id="edit-return-date" />
       </div>
     </div>
@@ -1213,7 +1213,7 @@
               });
             }
             if (data.calendarStatus === "synced") {
-              toast(`📅 已同步回貨提醒（${data.calendarName || "主日曆"} 07:00）`);
+              toast(`📅 已同步回貨提醒（${data.calendarName || "主日曆"} 06:30）`);
             } else if (data.calendarStatus === "error") {
               toast(`⚠️ 紀錄已存，但日曆寫入失敗：${data.calendarError || "請在 Apps Script 執行授權"}`);
             }
@@ -1529,7 +1529,7 @@
       lines.push(`NRS：${rawNrs}`);
     }
     lines.push(`放行單：${passStr}`, `日期：${r.createdAt || ""}`);
-    if (r.returnDate) lines.push(`回貨日期：${r.returnDate}（07:00 提醒）`);
+    if (r.returnDate) lines.push(`回貨日期：${r.returnDate}（06:30 提醒）`);
     if (r.note) lines.push(`備註：${r.note}`);
     return lines.join("\n");
   }
@@ -2621,5 +2621,4 @@
 })();
 </script>
 </body>
-
 </html>
